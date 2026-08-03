@@ -71,6 +71,15 @@ export interface RetrieveOptions<D extends Scored> {
   prefilter?: Prefilter<D>;
   /** Candidates per source call. Defaults to 4k, bounded. */
   pageSize?: number;
+  /**
+   * Resume from a cursor a previous call returned.
+   *
+   * Exactly-once holds WITHIN a call. Across calls the seen-set is gone,
+   * so a document rescored below the cursor between calls qualifies again
+   * and comes back twice. If the cursor carries a version and the source
+   * reports a different one, the result says so rather than pretending.
+   */
+  after?: Cursor;
   /** Ceiling on candidates examined before giving up. */
   maxScanned?: number;
   /**
@@ -207,7 +216,8 @@ export async function retrieve<D extends Scored>(
   const hits: D[] = [];
   const violations: RecallViolation<D>[] = [];
   const seen = new Set<string>();
-  let cursor: Cursor | null = null;
+  let cursor: Cursor | null = options.after ?? null;
+  const resumedFrom = options.after?.version;
   let scanned = 0;
   let authorizations = 0;
   let duplicatesSuppressed = 0;
@@ -273,6 +283,9 @@ export async function retrieve<D extends Scored>(
       pagesVersioned++;
       if (version === undefined) version = page.version;
       else if (page.version !== version) rankingChanged = true;
+      // The cursor was taken from a different ranking than the one being
+      // walked now, so "after this position" no longer means what it meant.
+      if (resumedFrom !== undefined && page.version !== resumedFrom) rankingChanged = true;
     }
     let consumed = 0;
 
@@ -309,7 +322,7 @@ export async function retrieve<D extends Scored>(
       seen.add(document.id);
       scanned++;
       consumed++;
-      cursor = cursorOf(document);
+      cursor = cursorOf(document, version);
 
       if (visibility === 'excluded') {
         prefiltered++;
@@ -375,7 +388,10 @@ export async function retrieve<D extends Scored>(
           authorize,
           violations,
           remaining: () => maxAuthorizations - authorizations,
-          scanBudget: options.maxAuditScanned ?? Math.max(0, maxScanned - scanned),
+          scanBudget:
+            options.maxAuditScanned === undefined
+              ? Math.max(0, maxScanned - scanned)
+              : positiveInt(options.maxAuditScanned, 'maxAuditScanned'),
           expectVersion: version,
         })
       : { covered: false, sampledAll: false };
@@ -467,12 +483,22 @@ async function auditIndexExclusions<D extends Scored>(
   let versioned = 0;
   let version: string | number | undefined;
 
+  /**
+   * Coverage means the widened scan actually REACHED the scan's boundary.
+   *
+   * An audit source that returns `{ items: [], done: true }` has said
+   * nothing about the range, and calling that complete coverage certifies
+   * a recall guarantee against a source that was never read.
+   */
+  const reached = (): boolean => cursor !== null && compare(cursor, context.until) >= 0;
+
   const finish = (covered: boolean): AuditOutcome => ({
-    covered,
+    covered: covered && reached(),
     // A multi-page audit that cannot say which ranking it walked has the
     // same hole the main scan has: an excluded document promoted above the
     // audit cursor between pages is skipped in silence.
-    sampledAll: covered && missed === sampled && !(pages > 1 && versioned < pages),
+    sampledAll:
+      covered && reached() && missed === sampled && !(pages > 1 && versioned < pages),
   });
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -483,6 +509,7 @@ async function auditIndexExclusions<D extends Scored>(
     const page: Page<D> = await options.auditSource!.page(cursor, context.pageSize);
     if (!page || !Array.isArray(page.items)) return incomplete;
     if (page.items.length === 0) return page.done === true ? finish(true) : incomplete;
+
     assertOrdered(page.items, cursor);
 
     pages++;

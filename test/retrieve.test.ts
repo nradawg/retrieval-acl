@@ -263,13 +263,30 @@ describe('budgets', () => {
   it('hands back a cursor so the caller can resume', async () => {
     const store = { docs: docs(60, () => 'a') };
     const first = await retrieve({ k: 10, source: arraySource(store), authorize: allowOwner('a') });
-    const source = arraySource(store);
     const second = await retrieve({
       k: 10,
-      source: { page: (after, limit) => source.page(after ?? first.cursor, limit) },
+      source: arraySource(store),
+      after: first.cursor ?? undefined,
       authorize: allowOwner('a'),
     });
     expect(second.hits.map((doc) => doc.id)).not.toContain(first.hits[0]!.id);
+  });
+
+  it('notices when a resumed scan is walking a different ranking', async () => {
+    // A document rescored below the cursor between calls qualifies again
+    // and comes back twice — and the second call built a fresh seen-set,
+    // so nothing in it can tell.
+    const store = { docs: docs(30, () => 'a') };
+    const first = await retrieve({ k: 5, source: arraySource(store, 'v1'), authorize: allowOwner('a') });
+    expect(first.cursor?.version).toBe('v1');
+    const second = await retrieve({
+      k: 5,
+      source: arraySource(store, 'v2'),
+      after: first.cursor ?? undefined,
+      authorize: allowOwner('a'),
+    });
+    expect(second.rankingChanged).toBe(true);
+    expect(second.complete).toBe(false);
   });
 
   it('does not advance the cursor past a candidate it never authorized', async () => {
@@ -618,6 +635,53 @@ describe('ACL asymmetry', () => {
     });
     expect(result.auditScope).toBe('index-partial');
     expect(result.complete).toBe(false);
+  });
+
+  it('will not certify coverage against an audit source that said nothing', async () => {
+    // `{ items: [], done: true }` says nothing about the range. Calling
+    // that complete coverage certifies recall against a source that was
+    // never read.
+    const everything = docs(20, () => 'a');
+    const result = await retrieve({
+      k: 5,
+      source: arraySource({ docs: everything }),
+      auditSource: { async page() { return { items: [], done: true }; } },
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+    });
+    expect(result.auditScope).toBe('index-partial');
+    expect(result.recallVerified).toBe(false);
+    expect(result.complete).toBe(false);
+  });
+
+  it('will not certify coverage from an audit source that ends early', async () => {
+    const everything = docs(40, () => 'a');
+    const short = { docs: everything.slice(0, 3) };
+    const result = await retrieve({
+      k: 20,
+      source: arraySource({ docs: everything }),
+      auditSource: arraySource(short),
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+    });
+    expect(result.auditScope).toBe('index-partial');
+    expect(result.complete).toBe(false);
+  });
+
+  it('validates the widened audit ceiling', async () => {
+    const everything = docs(10, () => 'a');
+    for (const bad of [NaN, -1, 2.5, Infinity]) {
+      await expect(
+        retrieve({
+          k: 5,
+          source: arraySource({ docs: everything }),
+          auditSource: arraySource({ docs: everything }),
+          authorize: allowOwner('a'),
+          auditEvery: 1,
+          maxAuditScanned: bad,
+        }),
+      ).rejects.toThrow(/maxAuditScanned must be a non-negative integer/);
+    }
   });
 
   it('reports no violation when the prefilter is correct', async () => {

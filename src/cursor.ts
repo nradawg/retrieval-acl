@@ -21,10 +21,25 @@ import { RetrievalError, type Scored } from './types.js';
 export interface Cursor {
   score: number;
   id: string;
+  /**
+   * The ranking this position was taken from.
+   *
+   * A score and an id locate a document within ONE ranking. Hand the same
+   * cursor to a later call after the document has been rescored below it
+   * and the document now qualifies as "after the cursor" — so it comes
+   * back a second time, and the second call has no way to know, because it
+   * built a fresh seen-set and compares versions only within itself.
+   *
+   * Carrying the version makes that detectable: a resumed scan whose
+   * source reports a different ranking stops claiming completeness.
+   */
+  version?: string | number;
 }
 
-export function cursorOf(document: Scored): Cursor {
-  return { score: document.score, id: document.id };
+export function cursorOf(document: Scored, version?: string | number): Cursor {
+  return version === undefined
+    ? { score: document.score, id: document.id }
+    : { score: document.score, id: document.id, version };
 }
 
 /**
