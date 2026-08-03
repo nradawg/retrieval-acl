@@ -127,6 +127,17 @@ export interface RetrieveResult<D extends Scored> {
   auditScope: AuditScope;
   /** True when the source reported its ranking changing mid-scan. */
   rankingChanged: boolean;
+  /**
+   * True when a multi-page scan could not confirm the ranking held still.
+   *
+   * `version` is optional, and a source that never sends one — or sends
+   * one on every page except the one where the ranking moved — leaves
+   * `rankingChanged` false while a document promoted from below the cursor
+   * to above it is silently never returned. Absence of evidence is not
+   * evidence here, so it is reported separately rather than folded into
+   * "nothing changed".
+   */
+  rankingUnverified: boolean;
   /** Where to resume, if the caller wants the next page of allowed results. */
   cursor: Cursor | null;
 }
@@ -182,14 +193,16 @@ export async function retrieve<D extends Scored>(
   let stopped: StopReason = 'exhausted';
   let version: string | number | undefined;
   let rankingChanged = false;
-  const auditScope: AuditScope =
+  let pagesRead = 0;
+  let pagesVersioned = 0;
+  let auditScope: AuditScope =
     auditEvery === 0 ? 'none' : options.auditSource ? 'index' : 'prefilter';
 
   if (k === 0) {
     return {
       hits, complete: true, stopped: 'filled', scanned, authorizations,
       duplicatesSuppressed, prefiltered, denied, violations, cursor,
-      auditScope, rankingChanged,
+      auditScope, rankingChanged, rankingUnverified: false,
     };
   }
 
@@ -229,7 +242,9 @@ export async function retrieve<D extends Scored>(
       throw new RetrievalError('The source returned a page without an items array', 'sourceContract');
     }
     assertOrdered(page.items, cursor);
+    pagesRead++;
     if (page.version !== undefined) {
+      pagesVersioned++;
       if (version === undefined) version = page.version;
       else if (page.version !== version) rankingChanged = true;
     }
@@ -324,16 +339,23 @@ export async function retrieve<D extends Scored>(
     }
   }
 
-  if (options.auditSource && auditEvery > 0 && cursor) {
-    await auditIndexExclusions(options, {
-      seen,
-      until: cursor,
-      pageSize,
-      authorize,
-      violations,
-      remaining: () => maxAuthorizations - authorizations,
-    });
+  if (options.auditSource && auditEvery > 0) {
+    const covered = cursor
+      ? await auditIndexExclusions(options, {
+          seen,
+          until: cursor,
+          pageSize,
+          authorize,
+          violations,
+          remaining: () => maxAuthorizations - authorizations,
+        })
+      : false;
+    if (!covered) auditScope = 'index-partial';
   }
+
+  // A single page that reported `done` never had a second ranking to
+  // disagree with. Anything longer needs the source to say so.
+  const rankingUnverified = pagesRead > 1 && pagesVersioned < pagesRead;
 
   return {
     hits,
@@ -348,7 +370,9 @@ export async function retrieve<D extends Scored>(
     complete:
       (stopped === 'filled' || stopped === 'exhausted') &&
       violations.length === 0 &&
-      !rankingChanged,
+      !rankingChanged &&
+      !rankingUnverified &&
+      auditScope !== 'index-partial',
     stopped,
     scanned,
     authorizations,
@@ -359,6 +383,7 @@ export async function retrieve<D extends Scored>(
     cursor,
     auditScope,
     rankingChanged,
+    rankingUnverified,
   };
 }
 
@@ -383,32 +408,38 @@ interface AuditContext<D extends Scored> {
 async function auditIndexExclusions<D extends Scored>(
   options: RetrieveOptions<D>,
   context: AuditContext<D>,
-): Promise<void> {
+): Promise<boolean> {
   const every = options.auditEvery ?? 0;
+  const MAX_ROUNDS = 1_000;
   let cursor: Cursor | null = null;
   let missed = 0;
 
-  for (let round = 0; round < 1_000; round++) {
-    if (context.remaining() <= 0) return;
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    // Every exit below is a FAILURE to cover the range, and each one used
+    // to return silently — leaving the result claiming the index-side ACL
+    // had been verified when the audit never ran.
+    if (context.remaining() <= 0) return false;
     const page: Page<D> = await options.auditSource!.page(cursor, context.pageSize);
-    if (!page || !Array.isArray(page.items) || page.items.length === 0) return;
+    if (!page || !Array.isArray(page.items)) return false;
+    if (page.items.length === 0) return page.done === true;
     assertOrdered(page.items, cursor);
 
     for (const document of page.items) {
       if (cursor && !isAfter(document, cursor)) continue;
       cursor = cursorOf(document);
-      // Past where the scan reached — beyond this, absence is not evidence
-      // of exclusion, it is just where the scan stopped.
-      if (!isAfter(context.until, document) && compare(document, context.until) > 0) return;
+      // Past where the scan reached. Beyond this, absence is not evidence
+      // of exclusion — it is just where the scan stopped.
+      if (compare(document, context.until) > 0) return true;
       if (context.seen.has(document.id)) continue;
 
       missed++;
       if (missed % every !== 0) continue;
-      if (context.remaining() <= 0) return;
+      if (context.remaining() <= 0) return false;
       if ((await context.authorize(document)) === 'allow') {
         context.violations.push({ document, scanned: missed });
       }
     }
-    if (page.done) return;
+    if (page.done) return true;
   }
+  return false;
 }

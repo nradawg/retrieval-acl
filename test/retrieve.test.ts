@@ -18,14 +18,21 @@ interface Doc extends Scored {
 const docs = (count: number, owner = (i: number) => (i % 2 === 0 ? 'a' : 'b')): Doc[] =>
   Array.from({ length: count }, (_, i) => ({ id: `d${String(i).padStart(3, '0')}`, score: 1 - i / 1000, owner: owner(i) }));
 
-/** A source backed by a mutable array, paging by key the way a real one must. */
-function arraySource(store: { docs: Doc[] }): CandidateSource<Doc> {
+/**
+ * A source backed by a mutable array, paging by key the way a real one must.
+ *
+ * It reports a ranking version, because a multi-page scan cannot claim to
+ * be the true top-k without one.
+ */
+function arraySource(store: { docs: Doc[] }, version: string | null = 'v1'): CandidateSource<Doc> {
   return {
     async page(after: Cursor | null, limit: number) {
       const sorted = [...store.docs].sort(compare);
       const rest = after ? sorted.filter((doc) => isAfter(doc, after)) : sorted;
       const items = rest.slice(0, limit);
-      return { items, done: items.length === rest.length };
+      // `null` means "this source never says". Passing `undefined` would
+      // take the default instead, which is the opposite of the point.
+      return { items, done: items.length === rest.length, version: version ?? undefined };
     },
   };
 }
@@ -333,6 +340,36 @@ describe('budgets', () => {
     expect(result.complete).toBe(false);
   });
 
+  it('will not claim completeness when no page said which ranking it came from', async () => {
+    // Absence of evidence is not evidence. A source that never sends a
+    // version leaves rankingChanged false while a promoted document is
+    // silently never returned.
+    const store2 = { docs: docs(20, () => 'a') };
+    const result = await retrieve({
+      k: 20,
+      source: arraySource(store2, null),
+      authorize: allowOwner('a'),
+      pageSize: 5,
+    });
+    expect(result.hits).toHaveLength(20);
+    expect(result.rankingUnverified).toBe(true);
+    expect(result.complete).toBe(false);
+  });
+
+  it('accepts a single done page without a version', async () => {
+    // One page that reported `done` never had a second ranking to
+    // disagree with.
+    const store2 = { docs: docs(5, () => 'a') };
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store2, null),
+      authorize: allowOwner('a'),
+      pageSize: 50,
+    });
+    expect(result.rankingUnverified).toBe(false);
+    expect(result.complete).toBe(true);
+  });
+
   it('stays complete when the ranking held still', async () => {
     const store2 = { docs: docs(10, () => 'a') };
     const inner = arraySource(store2);
@@ -452,6 +489,37 @@ describe('ACL asymmetry', () => {
     });
     expect(result.auditScope).toBe('index');
     expect(result.violations.length).toBeGreaterThan(0);
+    expect(result.complete).toBe(false);
+  });
+
+  it('admits when the audit ran out of budget before covering the range', async () => {
+    // Returning silently here claims the index-side ACL was verified when
+    // the audit never ran.
+    const everything = docs(20, () => 'a');
+    const indexView = { docs: everything.filter((_, i) => i % 2 === 0) };
+    const result = await retrieve({
+      k: 3,
+      source: arraySource(indexView),
+      auditSource: arraySource({ docs: everything }),
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+      maxAuthorizations: 3,
+    });
+    expect(result.auditScope).toBe('index-partial');
+    expect(result.complete).toBe(false);
+  });
+
+  it('admits when the widened source stalls', async () => {
+    const everything = docs(10, () => 'a');
+    const stalling: CandidateSource<Doc> = { async page() { return { items: [], done: false }; } };
+    const result = await retrieve({
+      k: 10,
+      source: arraySource({ docs: everything }),
+      auditSource: stalling,
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+    });
+    expect(result.auditScope).toBe('index-partial');
     expect(result.complete).toBe(false);
   });
 

@@ -83,4 +83,18 @@ export type StopReason =
  * sample it. Verifying that half needs a source that can page without the
  * index-side ACL applied.
  */
-export type AuditScope = 'none' | 'prefilter' | 'index';
+export type AuditScope =
+  | 'none'
+  | 'prefilter'
+  /** The widened source was read across the whole range the scan covered. */
+  | 'index'
+  /**
+   * Index auditing was asked for and did not finish.
+   *
+   * The budget ran out, the widened source stalled, or the range was
+   * longer than the audit was allowed to walk. Reporting this as `index`
+   * would say the index-side ACL was verified when it was not — and a
+   * stale restrictive ACL suppresses authorized documents without ever
+   * producing a violation.
+   */
+  | 'index-partial';
