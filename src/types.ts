@@ -66,4 +66,21 @@ export interface RecallViolation<D extends Scored> {
 }
 
 /** Why the fill loop stopped. */
-export type StopReason = 'filled' | 'exhausted' | 'scanLimit' | 'authorizationLimit';
+export type StopReason =
+  | 'filled'
+  | 'exhausted'
+  | 'scanLimit'
+  | 'authorizationLimit'
+  /** The source kept saying more results existed and kept returning none. */
+  | 'stalled';
+
+/**
+ * How far the recall audit could actually see.
+ *
+ * `prefilter` is the weaker claim and the easy one to overstate: the
+ * application-side callback is audited, but a document the SEARCH BACKEND
+ * excluded never reached this process at all, so no callback here can
+ * sample it. Verifying that half needs a source that can page without the
+ * index-side ACL applied.
+ */
+export type AuditScope = 'none' | 'prefilter' | 'index';

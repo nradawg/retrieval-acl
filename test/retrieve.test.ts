@@ -209,11 +209,14 @@ describe('exactly once', () => {
     expect(hits).toHaveLength(6);
   });
 
-  it('stops rather than spinning when a source returns nothing but claims more', async () => {
+  it('does not call it exhaustion when the source says more results exist', async () => {
+    // The source explicitly said otherwise. Reporting completeness here
+    // tells the caller the search finished when it did not.
     const source: CandidateSource<Doc> = { async page() { return { items: [], done: false }; } };
     const result = await retrieve({ k: 5, source, authorize: allowOwner('a') });
     expect(result.hits).toEqual([]);
-    expect(result.stopped).toBe('exhausted');
+    expect(result.stopped).toBe('stalled');
+    expect(result.complete).toBe(false);
   });
 });
 
@@ -312,6 +315,52 @@ describe('budgets', () => {
     expect(result.stopped).toBe('authorizationLimit');
   });
 
+  it('stops claiming completeness when the ranking changed underneath it', async () => {
+    // A keyset cursor holds a score, and scores move. Rescore a document
+    // from below the cursor to above it and it is never returned — while
+    // the scan fills k and calls itself the top-k.
+    const store2 = { docs: docs(20, () => 'a') };
+    let call = 0;
+    const inner = arraySource(store2);
+    const source: CandidateSource<Doc> = {
+      async page(after, limit) {
+        const page = await inner.page(after, limit);
+        return { ...page, version: ++call <= 1 ? 'v1' : 'v2' };
+      },
+    };
+    const result = await retrieve({ k: 20, source, authorize: allowOwner('a'), pageSize: 5 });
+    expect(result.rankingChanged).toBe(true);
+    expect(result.complete).toBe(false);
+  });
+
+  it('stays complete when the ranking held still', async () => {
+    const store2 = { docs: docs(10, () => 'a') };
+    const inner = arraySource(store2);
+    const source: CandidateSource<Doc> = {
+      async page(after, limit) {
+        return { ...(await inner.page(after, limit)), version: 'v1' };
+      },
+    };
+    const result = await retrieve({ k: 10, source, authorize: allowOwner('a'), pageSize: 3 });
+    expect(result.rankingChanged).toBe(false);
+    expect(result.complete).toBe(true);
+  });
+
+  it('validates the authorization ceiling like every other budget', async () => {
+    // NaN makes the comparison permanently false, so the ceiling vanishes.
+    const store2 = { docs: docs(10) };
+    for (const bad of [NaN, 1.5, -1, Infinity]) {
+      await expect(
+        retrieve({
+          k: 5,
+          source: arraySource(store2),
+          authorize: allowOwner('a'),
+          maxAuthorizations: bad,
+        }),
+      ).rejects.toThrow(/maxAuthorizations must be a non-negative integer/);
+    }
+  });
+
   it('never exceeds the scan budget it was given', async () => {
     const store = { docs: docs(400, () => 'nobody') };
     const result = await retrieve({
@@ -375,6 +424,49 @@ describe('ACL asymmetry', () => {
     // The audit only samples. One confirmed violation means the ones it
     // did NOT sample could outrank everything returned.
     expect(result.complete).toBe(false);
+  });
+
+  it('admits that a prefilter-only audit cannot see index exclusions', async () => {
+    // A document the SEARCH BACKEND excluded never reaches this process,
+    // so no callback here can sample it.
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: () => 'possible',
+      auditEvery: 1,
+    });
+    expect(result.auditScope).toBe('prefilter');
+  });
+
+  it('finds documents the INDEX excluded, given a widened source', async () => {
+    const everything = docs(20, () => 'a');
+    // The index applies a stale ACL and hides half of them.
+    const indexView = { docs: everything.filter((_, i) => i % 2 === 0) };
+    const result = await retrieve({
+      k: 20,
+      source: arraySource(indexView),
+      auditSource: arraySource({ docs: everything }),
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+    });
+    expect(result.auditScope).toBe('index');
+    expect(result.violations.length).toBeGreaterThan(0);
+    expect(result.complete).toBe(false);
+  });
+
+  it('reports no violation when the index hides nothing it should not', async () => {
+    const everything = docs(20);
+    const indexView = { docs: everything.filter((doc) => doc.owner === 'a') };
+    const result = await retrieve({
+      k: 20,
+      source: arraySource(indexView),
+      auditSource: arraySource({ docs: everything }),
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+    });
+    expect(result.violations).toEqual([]);
+    expect(result.complete).toBe(true);
   });
 
   it('reports no violation when the prefilter is correct', async () => {

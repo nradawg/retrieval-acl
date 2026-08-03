@@ -23,9 +23,10 @@
  * answer.
  */
 
-import { assertOrdered, cursorOf, isAfter, type Cursor } from './cursor.js';
+import { assertOrdered, compare, cursorOf, isAfter, type Cursor } from './cursor.js';
 import {
   RetrievalError,
+  type AuditScope,
   type Authorizer,
   type Prefilter,
   type RecallViolation,
@@ -37,6 +38,18 @@ export interface Page<D extends Scored> {
   items: D[];
   /** True when nothing ranks after these items. */
   done: boolean;
+  /**
+   * An opaque token identifying the ranking these items came from.
+   *
+   * A keyset cursor holds a score, and scores move. Rescore a document
+   * from below the cursor to above it and it is no longer "after" the
+   * cursor, so it is never returned — while the scan happily fills k and
+   * calls itself complete. Nothing in this process can detect that; only
+   * the index knows its ranking changed. When the source reports a
+   * version and it changes mid-scan, the result stops claiming to be the
+   * true top-k.
+   */
+  version?: string | number;
 }
 
 export interface CandidateSource<D extends Scored> {
@@ -62,6 +75,20 @@ export interface RetrieveOptions<D extends Scored> {
   maxScanned?: number;
   /** Ceiling on authorizer calls, which are the expensive ones. */
   maxAuthorizations?: number;
+  /**
+   * A source that pages WITHOUT the index-side ACL applied.
+   *
+   * Without this the audit is confined to the application-side prefilter,
+   * which is the half that was never the problem. The dangerous filter is
+   * the one in the search backend: a document it excludes never reaches
+   * this process, so no callback here can sample it, and the retrieval
+   * returns fewer or lower-ranked hits with zero violations reported.
+   *
+   * Supplying it is a privileged operation — it reads past the index's own
+   * permission filter — and it is only ever used to ASK the authorizer,
+   * never to return a document.
+   */
+  auditSource?: CandidateSource<D>;
   /**
    * Send every Nth prefilter-excluded candidate to the authorizer anyway.
    *
@@ -96,6 +123,10 @@ export interface RetrieveResult<D extends Scored> {
   denied: number;
   /** Prefilter exclusions the audit found the authorizer would allow. */
   violations: RecallViolation<D>[];
+  /** How far the audit could see. See {@link AuditScope}. */
+  auditScope: AuditScope;
+  /** True when the source reported its ranking changing mid-scan. */
+  rankingChanged: boolean;
   /** Where to resume, if the caller wants the next page of allowed results. */
   cursor: Cursor | null;
 }
@@ -130,7 +161,10 @@ export async function retrieve<D extends Scored>(
     Math.max(1, options.pageSize ?? Math.max(k * 4, 10)),
   );
   const maxScanned = options.maxScanned ?? Math.max(k * 100, 1_000);
-  const maxAuthorizations = options.maxAuthorizations ?? Number.POSITIVE_INFINITY;
+  const maxAuthorizations =
+    options.maxAuthorizations === undefined
+      ? Number.POSITIVE_INFINITY
+      : positiveInt(options.maxAuthorizations, 'maxAuthorizations');
   const auditEvery = options.auditEvery ?? 0;
   positiveInt(maxScanned, 'maxScanned');
   if (auditEvery !== 0) positiveInt(auditEvery, 'auditEvery');
@@ -146,11 +180,16 @@ export async function retrieve<D extends Scored>(
   let denied = 0;
   let excludedCount = 0;
   let stopped: StopReason = 'exhausted';
+  let version: string | number | undefined;
+  let rankingChanged = false;
+  const auditScope: AuditScope =
+    auditEvery === 0 ? 'none' : options.auditSource ? 'index' : 'prefilter';
 
   if (k === 0) {
     return {
       hits, complete: true, stopped: 'filled', scanned, authorizations,
       duplicatesSuppressed, prefiltered, denied, violations, cursor,
+      auditScope, rankingChanged,
     };
   }
 
@@ -190,6 +229,10 @@ export async function retrieve<D extends Scored>(
       throw new RetrievalError('The source returned a page without an items array', 'sourceContract');
     }
     assertOrdered(page.items, cursor);
+    if (page.version !== undefined) {
+      if (version === undefined) version = page.version;
+      else if (page.version !== version) rankingChanged = true;
+    }
     let consumed = 0;
 
     for (const document of page.items) {
@@ -263,7 +306,10 @@ export async function retrieve<D extends Scored>(
       // Some churn is legitimate, so a few of these are tolerated.
       if (++stalledPages > STALL_LIMIT) {
         if (page.items.length === 0) {
-          stopped = 'exhausted';
+          // NOT exhaustion. The source explicitly said more results exist;
+          // reporting completeness here tells the caller the search
+          // finished when the source said the opposite.
+          stopped = 'stalled';
           break;
         }
         throw new RetrievalError(
@@ -278,6 +324,17 @@ export async function retrieve<D extends Scored>(
     }
   }
 
+  if (options.auditSource && auditEvery > 0 && cursor) {
+    await auditIndexExclusions(options, {
+      seen,
+      until: cursor,
+      pageSize,
+      authorize,
+      violations,
+      remaining: () => maxAuthorizations - authorizations,
+    });
+  }
+
   return {
     hits,
     // Filling k is complete. Running out of index is complete. Hitting a
@@ -288,7 +345,10 @@ export async function retrieve<D extends Scored>(
     // stop reason. The audit only samples, so one confirmed violation
     // means the prefilter is dropping documents the user may see, and the
     // ones it dropped unsampled could outrank everything returned.
-    complete: (stopped === 'filled' || stopped === 'exhausted') && violations.length === 0,
+    complete:
+      (stopped === 'filled' || stopped === 'exhausted') &&
+      violations.length === 0 &&
+      !rankingChanged,
     stopped,
     scanned,
     authorizations,
@@ -297,5 +357,58 @@ export async function retrieve<D extends Scored>(
     denied,
     violations,
     cursor,
+    auditScope,
+    rankingChanged,
   };
+}
+
+interface AuditContext<D extends Scored> {
+  seen: Set<string>;
+  until: Cursor;
+  pageSize: number;
+  authorize: (document: D) => Promise<'allow' | 'deny'>;
+  violations: RecallViolation<D>[];
+  remaining: () => number;
+}
+
+/**
+ * Sample what the INDEX filtered out, over the range the scan covered.
+ *
+ * The application-side prefilter is auditable from inside this process;
+ * the index-side one is not, because its exclusions never arrive. So the
+ * audit needs a second, widened source — and anything it finds that the
+ * main scan never saw, and that the authorizer allows, is a document the
+ * user was entitled to and did not get.
+ */
+async function auditIndexExclusions<D extends Scored>(
+  options: RetrieveOptions<D>,
+  context: AuditContext<D>,
+): Promise<void> {
+  const every = options.auditEvery ?? 0;
+  let cursor: Cursor | null = null;
+  let missed = 0;
+
+  for (let round = 0; round < 1_000; round++) {
+    if (context.remaining() <= 0) return;
+    const page: Page<D> = await options.auditSource!.page(cursor, context.pageSize);
+    if (!page || !Array.isArray(page.items) || page.items.length === 0) return;
+    assertOrdered(page.items, cursor);
+
+    for (const document of page.items) {
+      if (cursor && !isAfter(document, cursor)) continue;
+      cursor = cursorOf(document);
+      // Past where the scan reached — beyond this, absence is not evidence
+      // of exclusion, it is just where the scan stopped.
+      if (!isAfter(context.until, document) && compare(document, context.until) > 0) return;
+      if (context.seen.has(document.id)) continue;
+
+      missed++;
+      if (missed % every !== 0) continue;
+      if (context.remaining() <= 0) return;
+      if ((await context.authorize(document)) === 'allow') {
+        context.violations.push({ document, scanned: missed });
+      }
+    }
+    if (page.done) return;
+  }
 }
