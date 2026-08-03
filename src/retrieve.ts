@@ -180,12 +180,17 @@ export async function retrieve<D extends Scored>(
     return verdict;
   };
 
+  /** Consecutive pages that advanced nothing, before calling it a stall. */
+  let stalledPages = 0;
+  const STALL_LIMIT = 3;
+
   scanning: while (true) {
     const page: Page<D> = await options.source.page(cursor, pageSize);
     if (!page || !Array.isArray(page.items)) {
       throw new RetrievalError('The source returned a page without an items array', 'sourceContract');
     }
     assertOrdered(page.items, cursor);
+    let consumed = 0;
 
     for (const document of page.items) {
       // Overlap is not the source misbehaving — a score updated mid-scan
@@ -195,43 +200,43 @@ export async function retrieve<D extends Scored>(
         duplicatesSuppressed++;
         continue;
       }
-      seen.add(document.id);
-      scanned++;
-      cursor = cursorOf(document);
 
-      if (options.prefilter) {
-        const visibility = options.prefilter(document);
-        if (visibility !== 'possible' && visibility !== 'excluded') {
-          throw new RetrievalError(
-            `The prefilter returned ${JSON.stringify(visibility)} for ` +
-              `${JSON.stringify(document.id)}; only "possible" or "excluded" are answers`,
-            'badArgs',
-          );
-        }
-        if (visibility === 'excluded') {
-          prefiltered++;
-          excludedCount++;
-          // The audit. Its whole purpose is to make a broken asymmetry
-          // attributable, so it runs before the budget checks below — a
-          // violation found is worth more than one authorization saved.
-          if (auditEvery > 0 && excludedCount % auditEvery === 0) {
-            if ((await authorize(document)) === 'allow') {
-              violations.push({ document, scanned });
-            }
-          }
-          if (scanned >= maxScanned) {
-            stopped = 'scanLimit';
-            break scanning;
-          }
-          continue;
-        }
+      const visibility = options.prefilter ? options.prefilter(document) : 'possible';
+      if (visibility !== 'possible' && visibility !== 'excluded') {
+        throw new RetrievalError(
+          `The prefilter returned ${JSON.stringify(visibility)} for ` +
+            `${JSON.stringify(document.id)}; only "possible" or "excluded" are answers`,
+          'badArgs',
+        );
       }
 
-      if (authorizations >= maxAuthorizations) {
+      const audited = visibility === 'excluded' && auditEvery > 0 && (excludedCount + 1) % auditEvery === 0;
+      const needsAuthorization = visibility === 'possible' || audited;
+
+      // Checked BEFORE the candidate is consumed. Marking it seen and
+      // advancing the cursor past a candidate that was never authorized
+      // returns a resume key that skips it — permanently, and silently,
+      // even though authorizing it might have allowed it.
+      if (needsAuthorization && authorizations >= maxAuthorizations) {
         stopped = 'authorizationLimit';
         break scanning;
       }
-      if ((await authorize(document)) === 'allow') {
+
+      seen.add(document.id);
+      scanned++;
+      consumed++;
+      cursor = cursorOf(document);
+
+      if (visibility === 'excluded') {
+        prefiltered++;
+        excludedCount++;
+        // The audit exists to make a broken asymmetry attributable — but
+        // it spends the same budget as any other authorization, and a
+        // ceiling that audits ignore is not a ceiling.
+        if (audited && (await authorize(document)) === 'allow') {
+          violations.push({ document, scanned });
+        }
+      } else if ((await authorize(document)) === 'allow') {
         hits.push(document);
         if (hits.length >= k) {
           stopped = 'filled';
@@ -251,12 +256,25 @@ export async function retrieve<D extends Scored>(
       stopped = 'exhausted';
       break;
     }
-    if (page.items.length === 0) {
-      // A source that returns nothing but does not say it is done would
-      // spin forever. Treating it as exhausted is the only termination
-      // that does not invent results.
-      stopped = 'exhausted';
-      break;
+    if (consumed === 0) {
+      // Nothing advanced. A source that keeps returning the same overlap
+      // with `done: false` never reaches any budget, because budgets count
+      // candidates and none are being consumed — the request just hangs.
+      // Some churn is legitimate, so a few of these are tolerated.
+      if (++stalledPages > STALL_LIMIT) {
+        if (page.items.length === 0) {
+          stopped = 'exhausted';
+          break;
+        }
+        throw new RetrievalError(
+          `The source returned ${STALL_LIMIT + 1} consecutive pages containing nothing after the ` +
+            `cursor (${JSON.stringify(cursor?.id ?? null)}) while reporting more results. ` +
+            'It is not making progress, so the scan would never end.',
+          'sourceContract',
+        );
+      }
+    } else {
+      stalledPages = 0;
     }
   }
 
@@ -265,7 +283,12 @@ export async function retrieve<D extends Scored>(
     // Filling k is complete. Running out of index is complete. Hitting a
     // budget is NOT — and saying so is the difference between "there are
     // three" and "we stopped looking after three".
-    complete: stopped === 'filled' || stopped === 'exhausted',
+    //
+    // A recall violation also makes the answer incomplete, whatever the
+    // stop reason. The audit only samples, so one confirmed violation
+    // means the prefilter is dropping documents the user may see, and the
+    // ones it dropped unsampled could outrank everything returned.
+    complete: (stopped === 'filled' || stopped === 'exhausted') && violations.length === 0,
     stopped,
     scanned,
     authorizations,

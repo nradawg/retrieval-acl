@@ -176,6 +176,39 @@ describe('exactly once', () => {
     expect(hits.map((doc) => doc.id)).toEqual(flat.map((doc) => doc.id));
   });
 
+  it('stops rather than spinning on a source that keeps returning the same overlap', async () => {
+    // Budgets count CANDIDATES, and none are being consumed — so no
+    // budget is ever reached and the request simply hangs.
+    const repeated = docs(3, () => 'a');
+    let calls = 0;
+    const source: CandidateSource<Doc> = {
+      async page(after) {
+        calls++;
+        // After the first page every call hands back the same items.
+        return { items: repeated, done: false };
+      },
+    };
+    await expect(retrieve({ k: 10, source, authorize: allowOwner('a') })).rejects.toThrow(
+      /not making progress/,
+    );
+    expect(calls).toBeLessThan(10);
+  });
+
+  it('tolerates a few churning pages before calling it a stall', async () => {
+    const all = docs(6, () => 'a');
+    let call = 0;
+    const source: CandidateSource<Doc> = {
+      async page(after, limit) {
+        call++;
+        if (call === 2 || call === 3) return { items: all.slice(0, 3), done: false };
+        const rest = after ? all.filter((doc) => isAfter(doc, after)) : all;
+        return { items: rest.slice(0, limit), done: rest.length <= limit };
+      },
+    };
+    const { hits } = await retrieve({ k: 6, source, authorize: allowOwner('a'), pageSize: 3 });
+    expect(hits).toHaveLength(6);
+  });
+
   it('stops rather than spinning when a source returns nothing but claims more', async () => {
     const source: CandidateSource<Doc> = { async page() { return { items: [], done: false }; } };
     const result = await retrieve({ k: 5, source, authorize: allowOwner('a') });
@@ -227,6 +260,56 @@ describe('budgets', () => {
       authorize: allowOwner('a'),
     });
     expect(second.hits.map((doc) => doc.id)).not.toContain(first.hits[0]!.id);
+  });
+
+  it('does not advance the cursor past a candidate it never authorized', async () => {
+    // Returning its key as the resume cursor skips it permanently, even
+    // though authorizing it might have allowed it.
+    const store2 = { docs: docs(10, () => 'a') };
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store2),
+      authorize: allowOwner('a'),
+      maxAuthorizations: 0,
+    });
+    expect(result.stopped).toBe('authorizationLimit');
+    expect(result.hits).toEqual([]);
+    expect(result.cursor).toBeNull();
+    expect(result.scanned).toBe(0);
+  });
+
+  it('resumes from the cursor without losing the candidate it stopped on', async () => {
+    const store2 = { docs: docs(10, () => 'a') };
+    const first = await retrieve({
+      k: 10,
+      source: arraySource(store2),
+      authorize: allowOwner('a'),
+      maxAuthorizations: 4,
+    });
+    expect(first.hits).toHaveLength(4);
+    const source = arraySource(store2);
+    const second = await retrieve({
+      k: 10,
+      source: { page: (after, limit) => source.page(after ?? first.cursor, limit) },
+      authorize: allowOwner('a'),
+    });
+    const ids = [...first.hits, ...second.hits].map((doc) => doc.id);
+    expect(new Set(ids).size).toBe(10);
+  });
+
+  it('counts audits against the authorization ceiling', async () => {
+    // A ceiling that audits ignore is not a ceiling.
+    const store2 = { docs: docs(20, () => 'a') };
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store2),
+      authorize: allowOwner('a'),
+      prefilter: () => 'excluded',
+      auditEvery: 1,
+      maxAuthorizations: 3,
+    });
+    expect(result.authorizations).toBeLessThanOrEqual(3);
+    expect(result.stopped).toBe('authorizationLimit');
   });
 
   it('never exceeds the scan budget it was given', async () => {
@@ -289,6 +372,9 @@ describe('ACL asymmetry', () => {
     });
     expect(result.violations.length).toBeGreaterThan(0);
     expect(result.violations.every((each) => each.document.owner === 'a')).toBe(true);
+    // The audit only samples. One confirmed violation means the ones it
+    // did NOT sample could outrank everything returned.
+    expect(result.complete).toBe(false);
   });
 
   it('reports no violation when the prefilter is correct', async () => {
