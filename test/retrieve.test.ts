@@ -1,0 +1,422 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  RetrievalError,
+  compare,
+  isAfter,
+  retrieve,
+  type Authorizer,
+  type CandidateSource,
+  type Cursor,
+  type Prefilter,
+  type Scored,
+} from '../src/index.js';
+
+interface Doc extends Scored {
+  owner: string;
+}
+
+const docs = (count: number, owner = (i: number) => (i % 2 === 0 ? 'a' : 'b')): Doc[] =>
+  Array.from({ length: count }, (_, i) => ({ id: `d${String(i).padStart(3, '0')}`, score: 1 - i / 1000, owner: owner(i) }));
+
+/** A source backed by a mutable array, paging by key the way a real one must. */
+function arraySource(store: { docs: Doc[] }): CandidateSource<Doc> {
+  return {
+    async page(after: Cursor | null, limit: number) {
+      const sorted = [...store.docs].sort(compare);
+      const rest = after ? sorted.filter((doc) => isAfter(doc, after)) : sorted;
+      const items = rest.slice(0, limit);
+      return { items, done: items.length === rest.length };
+    },
+  };
+}
+
+const allowOwner = (owner: string): Authorizer<Doc> => async (doc) =>
+  doc.owner === owner ? 'allow' : 'deny';
+
+// ---------------------------------------------------------------------------
+// Filling k
+// ---------------------------------------------------------------------------
+
+describe('over-fetch', () => {
+  it('keeps fetching until k allowed results are found', async () => {
+    // Half the index is invisible, so a single fetch of k returns k/2.
+    const store = { docs: docs(100) };
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      pageSize: 10,
+    });
+    expect(result.hits).toHaveLength(10);
+    expect(result.hits.every((doc) => doc.owner === 'a')).toBe(true);
+    expect(result.complete).toBe(true);
+    expect(result.stopped).toBe('filled');
+  });
+
+  it('returns results in ranking order', async () => {
+    const store = { docs: docs(50) };
+    const { hits } = await retrieve({ k: 8, source: arraySource(store), authorize: allowOwner('a') });
+    const scores = hits.map((doc) => doc.score);
+    expect([...scores].sort((a, b) => b - a)).toEqual(scores);
+  });
+
+  it('never returns a denied document', async () => {
+    const store = { docs: docs(200) };
+    const { hits } = await retrieve({
+      k: 25,
+      source: arraySource(store),
+      authorize: allowOwner('b'),
+    });
+    expect(hits.every((doc) => doc.owner === 'b')).toBe(true);
+  });
+
+  it('reports exhaustion as complete when the index runs out', async () => {
+    const store = { docs: docs(6, () => 'a') };
+    const result = await retrieve({ k: 100, source: arraySource(store), authorize: allowOwner('a') });
+    expect(result.hits).toHaveLength(6);
+    expect(result.stopped).toBe('exhausted');
+    expect(result.complete).toBe(true);
+  });
+
+  it('handles k = 0 without touching the source', async () => {
+    const page = vi.fn();
+    const result = await retrieve({
+      k: 0,
+      source: { page } as unknown as CandidateSource<Doc>,
+      authorize: allowOwner('a'),
+    });
+    expect(result.hits).toEqual([]);
+    expect(page).not.toHaveBeenCalled();
+  });
+
+  it('returns nothing when the user may see nothing', async () => {
+    const store = { docs: docs(40, () => 'someone-else') };
+    const result = await retrieve({ k: 5, source: arraySource(store), authorize: allowOwner('a') });
+    expect(result.hits).toEqual([]);
+    expect(result.complete).toBe(true);
+    expect(result.denied).toBe(40);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Paging under mutation
+// ---------------------------------------------------------------------------
+
+describe('exactly once', () => {
+  it('does not drop a document when one above the window is deleted', async () => {
+    // Offset paging shifts every later document up by one, so the one at
+    // the boundary is never returned and nothing reports it.
+    const store = { docs: docs(30, () => 'a') };
+    const source: CandidateSource<Doc> = {
+      async page(after, limit) {
+        const result = await arraySource(store).page(after, limit);
+        // A write lands after the first page is served.
+        if (after === null) store.docs = store.docs.filter((doc) => doc.id !== 'd001');
+        return result;
+      },
+    };
+    const { hits } = await retrieve({ k: 20, source, authorize: allowOwner('a'), pageSize: 5 });
+    expect(new Set(hits.map((doc) => doc.id)).size).toBe(hits.length);
+    expect(hits).toHaveLength(20);
+  });
+
+  it('does not return a document twice when one is inserted', async () => {
+    const store = { docs: docs(30, () => 'a') };
+    let inserted = false;
+    const source: CandidateSource<Doc> = {
+      async page(after, limit) {
+        const result = await arraySource(store).page(after, limit);
+        if (!inserted) {
+          inserted = true;
+          store.docs.push({ id: 'zzz', score: 0.999, owner: 'a' });
+        }
+        return result;
+      },
+    };
+    const { hits } = await retrieve({ k: 15, source, authorize: allowOwner('a'), pageSize: 5 });
+    expect(new Set(hits.map((doc) => doc.id)).size).toBe(hits.length);
+  });
+
+  it('suppresses an overlap the source hands back', async () => {
+    // A score updated mid-scan can legitimately move a document back
+    // across the cursor. It must not be authorized or returned twice.
+    const all = docs(10, () => 'a');
+    let call = 0;
+    const source: CandidateSource<Doc> = {
+      async page() {
+        call++;
+        if (call === 1) return { items: all.slice(0, 5), done: false };
+        return { items: all.slice(3), done: true };
+      },
+    };
+    const authorize = vi.fn(allowOwner('a'));
+    const result = await retrieve({ k: 10, source, authorize });
+    expect(result.hits.map((doc) => doc.id)).toEqual(all.map((doc) => doc.id));
+    expect(result.duplicatesSuppressed).toBe(2);
+    expect(authorize).toHaveBeenCalledTimes(10);
+  });
+
+  it('authorizes each document at most once', async () => {
+    const store = { docs: docs(40, () => 'a') };
+    const authorize = vi.fn(allowOwner('a'));
+    const result = await retrieve({ k: 40, source: arraySource(store), authorize, pageSize: 7 });
+    expect(authorize).toHaveBeenCalledTimes(result.authorizations);
+    expect(new Set(authorize.mock.calls.map(([doc]) => doc.id)).size).toBe(result.authorizations);
+  });
+
+  it('breaks score ties by id so a cursor can name a position', async () => {
+    // Every tied document is otherwise both before and after the cursor.
+    const flat: Doc[] = Array.from({ length: 20 }, (_, i) => ({
+      id: `t${String(i).padStart(2, '0')}`,
+      score: 0.5,
+      owner: 'a',
+    }));
+    const store = { docs: flat };
+    const { hits } = await retrieve({ k: 20, source: arraySource(store), authorize: allowOwner('a'), pageSize: 3 });
+    expect(hits.map((doc) => doc.id)).toEqual(flat.map((doc) => doc.id));
+  });
+
+  it('stops rather than spinning when a source returns nothing but claims more', async () => {
+    const source: CandidateSource<Doc> = { async page() { return { items: [], done: false }; } };
+    const result = await retrieve({ k: 5, source, authorize: allowOwner('a') });
+    expect(result.hits).toEqual([]);
+    expect(result.stopped).toBe('exhausted');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Budgets, and admitting when they bite
+// ---------------------------------------------------------------------------
+
+describe('budgets', () => {
+  it('says the answer is incomplete when a scan limit stops it', async () => {
+    // Seven results with no indication the search was cut short is
+    // indistinguishable from there being only seven.
+    const store = { docs: docs(1000, (i) => (i < 990 ? 'nobody' : 'a')) };
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      maxScanned: 50,
+    });
+    expect(result.complete).toBe(false);
+    expect(result.stopped).toBe('scanLimit');
+    expect(result.hits.length).toBeLessThan(10);
+  });
+
+  it('says the answer is incomplete when an authorization budget stops it', async () => {
+    const store = { docs: docs(500, () => 'nobody') };
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      maxAuthorizations: 20,
+    });
+    expect(result.stopped).toBe('authorizationLimit');
+    expect(result.complete).toBe(false);
+    expect(result.authorizations).toBeLessThanOrEqual(20);
+  });
+
+  it('hands back a cursor so the caller can resume', async () => {
+    const store = { docs: docs(60, () => 'a') };
+    const first = await retrieve({ k: 10, source: arraySource(store), authorize: allowOwner('a') });
+    const source = arraySource(store);
+    const second = await retrieve({
+      k: 10,
+      source: { page: (after, limit) => source.page(after ?? first.cursor, limit) },
+      authorize: allowOwner('a'),
+    });
+    expect(second.hits.map((doc) => doc.id)).not.toContain(first.hits[0]!.id);
+  });
+
+  it('never exceeds the scan budget it was given', async () => {
+    const store = { docs: docs(400, () => 'nobody') };
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      maxScanned: 33,
+      pageSize: 25,
+    });
+    expect(result.scanned).toBeLessThanOrEqual(33);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The asymmetry
+// ---------------------------------------------------------------------------
+
+describe('ACL asymmetry', () => {
+  const store = { docs: docs(60) };
+
+  it('lets a permissive prefilter through harmlessly', async () => {
+    // Extra candidates arrive and the authorizer denies them.
+    const loose: Prefilter<Doc> = () => 'possible';
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: loose,
+    });
+    expect(result.hits.every((doc) => doc.owner === 'a')).toBe(true);
+    expect(result.prefiltered).toBe(0);
+  });
+
+  it('saves authorization calls when the prefilter agrees', async () => {
+    const matching: Prefilter<Doc> = (doc) => (doc.owner === 'a' ? 'possible' : 'excluded');
+    const authorize = vi.fn(allowOwner('a'));
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize,
+      prefilter: matching,
+    });
+    expect(result.hits).toHaveLength(10);
+    expect(result.authorizations).toBe(10);
+    expect(result.prefiltered).toBeGreaterThan(0);
+  });
+
+  it('finds a prefilter that drifted too strict', async () => {
+    // The failure that leaves no trace: the document never reaches the
+    // authorizer, so nothing anywhere records that it was dropped.
+    const tooStrict: Prefilter<Doc> = (doc) => (doc.id === 'd000' ? 'possible' : 'excluded');
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: tooStrict,
+      auditEvery: 1,
+    });
+    expect(result.violations.length).toBeGreaterThan(0);
+    expect(result.violations.every((each) => each.document.owner === 'a')).toBe(true);
+  });
+
+  it('reports no violation when the prefilter is correct', async () => {
+    const correct: Prefilter<Doc> = (doc) => (doc.owner === 'a' ? 'possible' : 'excluded');
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: correct,
+      auditEvery: 1,
+    });
+    expect(result.violations).toEqual([]);
+  });
+
+  it('audits deterministically, so a violation reproduces', async () => {
+    const tooStrict: Prefilter<Doc> = () => 'excluded';
+    const run = () =>
+      retrieve({
+        k: 10,
+        source: arraySource(store),
+        authorize: allowOwner('a'),
+        prefilter: tooStrict,
+        auditEvery: 5,
+        maxScanned: 40,
+      });
+    const first = await run();
+    const second = await run();
+    expect(first.violations.map((each) => each.document.id)).toEqual(
+      second.violations.map((each) => each.document.id),
+    );
+    expect(first.violations.length).toBeGreaterThan(0);
+  });
+
+  it('rejects a prefilter that answers in the authorizer\'s vocabulary', async () => {
+    const confused = (() => 'allow') as unknown as Prefilter<Doc>;
+    await expect(
+      retrieve({ k: 5, source: arraySource(store), authorize: allowOwner('a'), prefilter: confused }),
+    ).rejects.toThrow(/only "possible" or "excluded"/);
+  });
+
+  it('rejects an authorizer that answers in the prefilter\'s vocabulary', async () => {
+    const confused = (async () => 'possible') as unknown as Authorizer<Doc>;
+    await expect(
+      retrieve({ k: 5, source: arraySource(store), authorize: confused }),
+    ).rejects.toThrow(/only "allow" or "deny"/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Contract violations
+// ---------------------------------------------------------------------------
+
+describe('rejections', () => {
+  const store = { docs: docs(20) };
+
+  it('surfaces an authorizer failure rather than guessing', async () => {
+    // Treated as deny it is a silent recall collapse; as allow it is a
+    // leak. Neither is this module's decision.
+    const source = arraySource(store);
+    await expect(
+      retrieve({ k: 5, source, authorize: async () => { throw new Error('acl service down'); } }),
+    ).rejects.toThrow(/authorizer failed.*acl service down/i);
+  });
+
+  it('rejects an out-of-order page', async () => {
+    const source: CandidateSource<Doc> = {
+      async page() {
+        return { items: [{ id: 'a', score: 0.1, owner: 'a' }, { id: 'b', score: 0.9, owner: 'a' }], done: true };
+      },
+    };
+    await expect(retrieve({ k: 5, source, authorize: allowOwner('a') })).rejects.toThrow(
+      /out of ranking order/,
+    );
+  });
+
+  it('rejects a non-finite score', async () => {
+    const source: CandidateSource<Doc> = {
+      async page() {
+        return { items: [{ id: 'a', score: NaN, owner: 'a' }], done: true };
+      },
+    };
+    await expect(retrieve({ k: 5, source, authorize: allowOwner('a') })).rejects.toThrow(
+      /non-finite score/,
+    );
+  });
+
+  it('rejects a candidate with no id', async () => {
+    const source: CandidateSource<Doc> = {
+      async page() {
+        return { items: [{ id: '', score: 1, owner: 'a' }], done: true };
+      },
+    };
+    await expect(retrieve({ k: 5, source, authorize: allowOwner('a') })).rejects.toThrow(/no id/);
+  });
+
+  it('rejects a malformed page', async () => {
+    const source = { async page() { return { done: true } as never; } };
+    await expect(retrieve({ k: 5, source, authorize: allowOwner('a') })).rejects.toThrow(
+      /without an items array/,
+    );
+  });
+
+  it('rejects nonsensical options', async () => {
+    const source = arraySource(store);
+    await expect(retrieve({ k: -1, source, authorize: allowOwner('a') })).rejects.toThrow(
+      /non-negative integer/,
+    );
+    await expect(
+      retrieve({ k: 5, source: {} as unknown as CandidateSource<Doc>, authorize: allowOwner('a') }),
+    ).rejects.toThrow(/page\(\) method/);
+    await expect(
+      retrieve({ k: 5, source, authorize: undefined as unknown as Authorizer<Doc> }),
+    ).rejects.toThrow(/authorize\(\) function/);
+  });
+
+  it('orders equal scores by id, descending by score', () => {
+    expect(compare({ id: 'a', score: 1 }, { id: 'b', score: 2 })).toBeGreaterThan(0);
+    expect(compare({ id: 'a', score: 1 }, { id: 'b', score: 1 })).toBeLessThan(0);
+    expect(isAfter({ id: 'b', score: 1 }, { id: 'a', score: 1 })).toBe(true);
+    expect(isAfter({ id: 'a', score: 1 }, { id: 'b', score: 1 })).toBe(false);
+  });
+
+  it('carries a code on every error', async () => {
+    try {
+      await retrieve({ k: -1, source: arraySource(store), authorize: allowOwner('a') });
+      expect.unreachable();
+    } catch (error) {
+      expect((error as RetrievalError).code).toBe('badArgs');
+    }
+  });
+});
