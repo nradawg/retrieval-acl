@@ -443,6 +443,9 @@ describe('ACL asymmetry', () => {
     expect(result.hits).toHaveLength(10);
     expect(result.authorizations).toBe(10);
     expect(result.prefiltered).toBeGreaterThan(0);
+    // Exclusions were made and never checked, so this cannot be certified
+    // as the real top-k however cheap it was.
+    expect(result.complete).toBe(false);
   });
 
   it('finds a prefilter that drifted too strict', async () => {
@@ -535,6 +538,86 @@ describe('ACL asymmetry', () => {
     });
     expect(result.violations).toEqual([]);
     expect(result.complete).toBe(true);
+  });
+
+  it('will not certify the top-k when exclusions went unsampled', async () => {
+    // Sampling finds a broken prefilter; it does not certify a working
+    // one. The top-ranked allowed document can sit at an unsampled
+    // exclusion while a lower-ranked one fills the last slot.
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: (doc) => (doc.owner === 'a' ? 'possible' : 'excluded'),
+      auditEvery: 4,
+    });
+    expect(result.violations).toEqual([]);
+    expect(result.recallVerified).toBe(false);
+    expect(result.complete).toBe(false);
+  });
+
+  it('certifies the top-k when every exclusion was checked', async () => {
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: (doc) => (doc.owner === 'a' ? 'possible' : 'excluded'),
+      auditEvery: 1,
+    });
+    expect(result.recallVerified).toBe(true);
+    expect(result.complete).toBe(true);
+  });
+
+  it('will not certify when a prefilter excluded without any audit', async () => {
+    const result = await retrieve({
+      k: 5,
+      source: arraySource(store),
+      authorize: allowOwner('a'),
+      prefilter: (doc) => (doc.owner === 'a' ? 'possible' : 'excluded'),
+    });
+    expect(result.prefiltered).toBeGreaterThan(0);
+    expect(result.recallVerified).toBe(false);
+    expect(result.complete).toBe(false);
+  });
+
+  it('bounds the widened audit by the scan budget', async () => {
+    // The widened source has no ACL filter, so a small maxScanned with an
+    // unbounded audit is a small query with a large one behind it.
+    // The index shows four documents spread across the whole ranking, so
+    // the scan's range is wide even though it consumed almost nothing.
+    const everything = docs(400, () => 'a');
+    const indexView = { docs: everything.filter((_, i) => i % 100 === 0) };
+    let auditPages = 0;
+    const inner = arraySource({ docs: everything });
+    const result = await retrieve({
+      k: 4,
+      source: arraySource(indexView),
+      auditSource: {
+        page(after, limit) {
+          auditPages++;
+          return inner.page(after, limit);
+        },
+      },
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+      maxAuditScanned: 20,
+    });
+    expect(result.auditScope).toBe('index-partial');
+    expect(auditPages).toBeLessThan(10);
+  });
+
+  it('will not certify an audit that walked a different ranking', async () => {
+    const everything = docs(20, () => 'a');
+    const indexView = { docs: everything.filter((_, i) => i % 2 === 0) };
+    const result = await retrieve({
+      k: 10,
+      source: arraySource(indexView, 'v1'),
+      auditSource: arraySource({ docs: everything }, 'v9'),
+      authorize: allowOwner('a'),
+      auditEvery: 1,
+    });
+    expect(result.auditScope).toBe('index-partial');
+    expect(result.complete).toBe(false);
   });
 
   it('reports no violation when the prefilter is correct', async () => {

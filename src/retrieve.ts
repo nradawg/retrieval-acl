@@ -73,6 +73,15 @@ export interface RetrieveOptions<D extends Scored> {
   pageSize?: number;
   /** Ceiling on candidates examined before giving up. */
   maxScanned?: number;
+  /**
+   * Ceiling on candidates the widened audit may examine.
+   *
+   * Defaults to whatever is left of `maxScanned`. The widened source has
+   * no ACL filter, so it can hold far more candidates than the main one —
+   * a small `maxScanned` with an unbounded audit is a small query with a
+   * large one hidden behind it.
+   */
+  maxAuditScanned?: number;
   /** Ceiling on authorizer calls, which are the expensive ones. */
   maxAuthorizations?: number;
   /**
@@ -127,6 +136,21 @@ export interface RetrieveResult<D extends Scored> {
   auditScope: AuditScope;
   /** True when the source reported its ranking changing mid-scan. */
   rankingChanged: boolean;
+  /**
+   * Every exclusion this retrieval made or observed was put to the
+   * authorizer.
+   *
+   * Sampling finds a broken prefilter; it does not certify a working one.
+   * With `auditEvery: 4`, the top-ranked allowed document can sit at an
+   * unsampled exclusion, a lower-ranked one fills the last slot, and
+   * `violations` stays empty — so the absence of violations is not
+   * evidence that the answer is the real top-k.
+   *
+   * With no prefilter and no `auditSource` nothing was excluded in this
+   * process, so this is true — and says nothing about the index's own
+   * filter, which was not looked at.
+   */
+  recallVerified: boolean;
   /**
    * True when a multi-page scan could not confirm the ranking held still.
    *
@@ -197,12 +221,14 @@ export async function retrieve<D extends Scored>(
   let pagesVersioned = 0;
   let auditScope: AuditScope =
     auditEvery === 0 ? 'none' : options.auditSource ? 'index' : 'prefilter';
+  let prefilterAudits = 0;
+  let indexRecallVerified = true;
 
   if (k === 0) {
     return {
       hits, complete: true, stopped: 'filled', scanned, authorizations,
       duplicatesSuppressed, prefiltered, denied, violations, cursor,
-      auditScope, rankingChanged, rankingUnverified: false,
+      auditScope, rankingChanged, rankingUnverified: false, recallVerified: true,
     };
   }
 
@@ -291,8 +317,9 @@ export async function retrieve<D extends Scored>(
         // The audit exists to make a broken asymmetry attributable — but
         // it spends the same budget as any other authorization, and a
         // ceiling that audits ignore is not a ceiling.
-        if (audited && (await authorize(document)) === 'allow') {
-          violations.push({ document, scanned });
+        if (audited) {
+          prefilterAudits++;
+          if ((await authorize(document)) === 'allow') violations.push({ document, scanned });
         }
       } else if ((await authorize(document)) === 'allow') {
         hits.push(document);
@@ -340,7 +367,7 @@ export async function retrieve<D extends Scored>(
   }
 
   if (options.auditSource && auditEvery > 0) {
-    const covered = cursor
+    const outcome = cursor
       ? await auditIndexExclusions(options, {
           seen,
           until: cursor,
@@ -348,14 +375,21 @@ export async function retrieve<D extends Scored>(
           authorize,
           violations,
           remaining: () => maxAuthorizations - authorizations,
+          scanBudget: options.maxAuditScanned ?? Math.max(0, maxScanned - scanned),
+          expectVersion: version,
         })
-      : false;
-    if (!covered) auditScope = 'index-partial';
+      : { covered: false, sampledAll: false };
+    if (!outcome.covered) auditScope = 'index-partial';
+    indexRecallVerified = outcome.covered && outcome.sampledAll;
   }
 
   // A single page that reported `done` never had a second ranking to
   // disagree with. Anything longer needs the source to say so.
   const rankingUnverified = pagesRead > 1 && pagesVersioned < pagesRead;
+  // Every exclusion checked, not merely sampled. An unsampled exclusion
+  // could be the highest-ranked document the user was entitled to.
+  const recallVerified =
+    prefiltered === prefilterAudits && (options.auditSource ? indexRecallVerified : true);
 
   return {
     hits,
@@ -370,6 +404,7 @@ export async function retrieve<D extends Scored>(
     complete:
       (stopped === 'filled' || stopped === 'exhausted') &&
       violations.length === 0 &&
+      recallVerified &&
       !rankingChanged &&
       !rankingUnverified &&
       auditScope !== 'index-partial',
@@ -384,6 +419,7 @@ export async function retrieve<D extends Scored>(
     auditScope,
     rankingChanged,
     rankingUnverified,
+    recallVerified,
   };
 }
 
@@ -394,6 +430,17 @@ interface AuditContext<D extends Scored> {
   authorize: (document: D) => Promise<'allow' | 'deny'>;
   violations: RecallViolation<D>[];
   remaining: () => number;
+  /** Candidates the audit may examine before it must stop. */
+  scanBudget: number;
+  /** The ranking the main scan ran against, if it said. */
+  expectVersion: string | number | undefined;
+}
+
+interface AuditOutcome {
+  /** The audit reached the end of the range the scan covered. */
+  covered: boolean;
+  /** Every excluded candidate was authorized, not merely every Nth. */
+  sampledAll: boolean;
 }
 
 /**
@@ -408,38 +455,69 @@ interface AuditContext<D extends Scored> {
 async function auditIndexExclusions<D extends Scored>(
   options: RetrieveOptions<D>,
   context: AuditContext<D>,
-): Promise<boolean> {
+): Promise<AuditOutcome> {
   const every = options.auditEvery ?? 0;
   const MAX_ROUNDS = 1_000;
+  const incomplete: AuditOutcome = { covered: false, sampledAll: false };
   let cursor: Cursor | null = null;
   let missed = 0;
+  let sampled = 0;
+  let examined = 0;
+  let pages = 0;
+  let versioned = 0;
+  let version: string | number | undefined;
+
+  const finish = (covered: boolean): AuditOutcome => ({
+    covered,
+    // A multi-page audit that cannot say which ranking it walked has the
+    // same hole the main scan has: an excluded document promoted above the
+    // audit cursor between pages is skipped in silence.
+    sampledAll: covered && missed === sampled && !(pages > 1 && versioned < pages),
+  });
 
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    // Every exit below is a FAILURE to cover the range, and each one used
-    // to return silently — leaving the result claiming the index-side ACL
-    // had been verified when the audit never ran.
-    if (context.remaining() <= 0) return false;
+    // Every early exit below is a FAILURE to cover the range, and each one
+    // used to return silently — leaving the result claiming the index-side
+    // ACL had been verified when the audit never ran.
+    if (context.remaining() <= 0 || examined >= context.scanBudget) return incomplete;
     const page: Page<D> = await options.auditSource!.page(cursor, context.pageSize);
-    if (!page || !Array.isArray(page.items)) return false;
-    if (page.items.length === 0) return page.done === true;
+    if (!page || !Array.isArray(page.items)) return incomplete;
+    if (page.items.length === 0) return page.done === true ? finish(true) : incomplete;
     assertOrdered(page.items, cursor);
+
+    pages++;
+    if (page.version !== undefined) {
+      versioned++;
+      if (version === undefined) version = page.version;
+      else if (page.version !== version) return incomplete;
+    }
+    // The widened source walking a different ranking than the scan cannot
+    // be compared against it.
+    if (context.expectVersion !== undefined && version !== undefined && version !== context.expectVersion) {
+      return incomplete;
+    }
 
     for (const document of page.items) {
       if (cursor && !isAfter(document, cursor)) continue;
       cursor = cursorOf(document);
       // Past where the scan reached. Beyond this, absence is not evidence
       // of exclusion — it is just where the scan stopped.
-      if (compare(document, context.until) > 0) return true;
+      if (compare(document, context.until) > 0) return finish(true);
+      // The widened source has no ACL filter, so it can hold far more
+      // candidates than the main one. A small maxScanned with an unbounded
+      // audit is a small query with a large one hidden behind it.
+      if (++examined > context.scanBudget) return incomplete;
       if (context.seen.has(document.id)) continue;
 
       missed++;
       if (missed % every !== 0) continue;
-      if (context.remaining() <= 0) return false;
+      if (context.remaining() <= 0) return incomplete;
+      sampled++;
       if ((await context.authorize(document)) === 'allow') {
         context.violations.push({ document, scanned: missed });
       }
     }
-    if (page.done) return true;
+    if (page.done) return finish(true);
   }
-  return false;
+  return incomplete;
 }
