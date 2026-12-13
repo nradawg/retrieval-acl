@@ -75,6 +75,27 @@ const { violations, auditScope } = await retrieve({
 
 `auditScope` reports what was actually reached: `'none'`, `'prefilter'`, `'index'`, or `'index-partial'` when the audit ran out of budget, stalled, or never reached the boundary the scan covered. The widened source is only ever used to *ask* the authorizer — never to return a document — and it gets its own scan ceiling, because a source with no ACL filter can hold far more candidates than the filtered one.
 
+## Feeding it real hits
+
+`retrieve()` wants `{ id, score }`. Retrieval stacks return other things, so `adaptHits` and `sourceFromHits` accept LangChain `[Document, score]` tuples, LlamaIndex `{ node, score }`, and flat vector store matches with `metadata` or `payload`:
+
+```ts
+import { retrieve, sourceFromHits, metadataAuthorizer } from 'retrieval-acl';
+
+const source = sourceFromHits(await store.similaritySearchWithScore(query, 200));
+const { hits } = await retrieve({
+  k: 10,
+  source,
+  authorize: metadataAuthorizer({ field: 'allowed', principals: [user.id, ...user.groups] }),
+});
+hits.map((hit) => hit.raw);   // the original framework objects
+source.rejected;              // hits with no usable id or score, and why
+```
+
+Both halves fail closed. A hit with no id or a non-finite score is listed on `rejected` and never ranked; no id is invented. `metadataAuthorizer` allows only when the field is a string or an all-string array naming a principal the caller holds. Missing metadata, a missing field, a wrong type, an empty list, or a getter that throws is `deny`. There is no wildcard.
+
+`metadataAuthorizer` trusts whatever the index stored. Use it when the metadata is the source of truth; otherwise keep calling your real ACL service in `authorize`.
+
 ## Errors, not guesses
 
 An authorizer that throws is not caught and converted. Treated as `deny` it turns an outage into a silent recall collapse; treated as `allow` it turns one into a leak. Neither is this module's decision to make.
@@ -106,7 +127,7 @@ Five rounds. Almost every finding was the same shape — a guarantee reported as
 
 ```bash
 npm install
-npm test   # 55 tests: mutation during paging, budgets, audit coverage, ranking versions
+npm test   # 67 tests: mutation during paging, budgets, audit coverage, ranking versions, adapters
 ```
 
 ## License

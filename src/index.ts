@@ -24,3 +24,4 @@
 export * from './types.js';
 export * from './cursor.js';
 export * from './retrieve.js';
+export * from './adapt.js';
